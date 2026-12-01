@@ -1,53 +1,53 @@
-# Nextcloud JWT Auth app
+# Nextcloud JWT Auth 应用
 
-A [Nextcloud](https://nextcloud.com/) application which lets you auto-login users ([single-sign-on](https://en.wikipedia.org/wiki/Single_sign-on)) without them having to go through the Nextcloud login page.
+一个 [Nextcloud](https://nextcloud.com/) 应用，让用户无需经过 Nextcloud 登录页即可自动登录（[单点登录 / SSO](https://zh.wikipedia.org/wiki/%E5%96%AE%E4%B8%80%E7%99%BB%E5%85%A5)）。
 
-**Note**: This fork/port supports Nextcloud v28+ (tested against v35.0.2). The original app targeted Nextcloud v17 and used the `OC\Authentication\Login\*` internals removed in Nextcloud v18; the login flow has been rewritten to use `\OC\User\Session::createSessionToken()` + `completeLogin()` (a passwordless session token), which is the same pattern the maintained community SSO apps use. The app is registered via `IBootstrap` (no legacy `app.php`) and uses PHP attributes for controller annotations.
+**说明**：本移植版支持 Nextcloud v28+（已在 v35.0.2 上测试）。原版应用只支持 Nextcloud v17，且依赖在 Nextcloud v18 中已被移除的 `OC\Authentication\Login\*` 内部 API；登录流程已重写为使用 `\OC\User\Session::createSessionToken()` + `completeLogin()`（无密码会话令牌），这也是目前仍在维护的社区 SSO 应用所采用的方案。应用通过 `IBootstrap` 注册（不再使用旧式 `app.php`），控制器注解使用 PHP 属性（attributes）。
 
-**Redirect behavior**: the post-login redirect target is normalized to its canonical form with a trailing slash (`/apps/files` -> `/apps/files/`; URLs containing a dot, e.g. `/remote.php/webdav`, are left untouched). This avoids an extra nginx-generated 301 (which honors neither `overwritehost` nor the web root) on setups where the Nextcloud web root is served behind a path-based reverse proxy.
+**重定向行为**：登录后的跳转目标会被规范化为带尾部斜杠的标准形式（`/apps/files` -> `/apps/files/`；含点号的 URL 保持不变，例如 `/remote.php/webdav`）。这样可以避免在 Nextcloud 的 web 根目录部署在基于路径的反向代理后面时，nginx 额外生成的 301 跳转（它既不遵循 `overwritehost` 也不保留 web 根目录前缀）。
 
-To make use of this app, you need another system which generates temporary [JWT](https://jwt.io/) tokens, serving as a login identifier.
-The JWT Auth Nextcloud application securely processes these tokens and transparently logs the user into Nextcloud.
+使用本应用需要另一个系统来生成临时 [JWT](https://jwt.io/) 令牌，作为登录凭证。
+JWT Auth 应用会安全地校验这些令牌，并让用户无感地登录进 Nextcloud。
 
-**Note**: Nextcloud v28+ is required (see the note at the top of this document).
-
-
-## Flow
-
-1. A user visits any Nextcloud page which requires authentication
-
-2. If the user is not logged in, Nextcloud redirects the user to Nextcloud's login page (`/login`)
-
-3. The JWT Auth app intercepts this request and forwards the user to your other system ([Identity Provider](#identity-provider-requirements)'s **auto-login-trigger endpoint**)
-
-4. If not already logged in, the user follows steps which log them into your other (Identity Provider) system
-
-5. Your other (Identity Provider) system redirects the user to a special Nextcloud URL (one belonging to the JWT Auth app). The URL contains login information in the form of a [JWT](https://jwt.io/) token
-
-6. The JWT Auth app validates the JWT token, and if trusted, transparently (without user action) logs the user into Nextcloud
-
-7. The JWT Auth app redirects the user to the original page that the user tried to access (the one from step 1 above)
+**注意**：要求 Nextcloud v28+（见本文档顶部的说明）。
 
 
-## Prerequisites for using
+## 工作流程
 
-- users that you'd be logging in need to exist in Nextcloud. Whether you create them manually beforehand or you create them from another system using Nextcloud's [User Provisioning API](https://docs.nextcloud.com/server/16/admin_manual/configuration_user/instruction_set_for_users.html) is up to you.
+1. 用户访问任意需要认证的 Nextcloud 页面
 
-- another system which would assist in handling login requests for users. Let's call it an **Identity Provider**.
+2. 如果用户未登录，Nextcloud 会将其重定向到 Nextcloud 的登录页（`/login`）
+
+3. JWT Auth 应用拦截该请求，并把用户转发到你自己的另一套系统（[身份提供方](#身份提供方要求) 的 **自动登录触发端点**）
+
+4. 如果用户尚未登录该系统，则按流程先登录身份提供方
+
+5. 身份提供方将用户重定向到一个特殊的 Nextcloud URL（属于 JWT Auth 应用），URL 中以 [JWT](https://jwt.io/) 令牌的形式携带登录信息
+
+6. JWT Auth 应用校验该 JWT 令牌，校验通过后让用户无感（无需任何操作）登录进 Nextcloud
+
+7. JWT Auth 应用将用户重定向回最初想访问的页面（即第 1 步中的页面）
 
 
-## Identity Provider requirements
+## 使用前提
 
-What we call an Identity Provider is another web system of yours, which needs to serve 2 endpoints:
+- 待登录的用户必须已存在于 Nextcloud 中。你可以提前手动创建，也可以通过 Nextcloud 的 [用户供给 API（User Provisioning API）](https://docs.nextcloud.com/server/16/admin_manual/configuration_user/instruction_set_for_users.html) 从另一套系统创建。另外也可以开启下文的 `AutoCreateUser` 选项，让用户在首次 JWT 登录时自动创建。
 
-- an **auto-login-trigger endpoint** (e.g. `https://your-other-system/nextcloud/auto-login?targetPath=/apps/files/`) -- the user gets sent here whenever she's not logged into Nextcloud and a new login session needs to be started. This endpoint is responsible for authenticating the user on your other system first and then redirecting the user to the JWT Auth app (e.g. `https://your-nextcloud/apps/jwtauth/?token=JWT_TOKEN_HER&next=/apps/files/`). See [an example implementation below](#example-auto-login-trigger-endpoint).
-
-- a **logged out of Nextcloud confirmation page** (e.g. `https://your-other-system/nextcloud/logged-out`) -- the user gets sent here whenever she logs out of Nextcloud from Nextcloud's User Interface. Redirecting the user to the Nextcloud home page (or login page) would mean another auto-login flow would get triggered. This goes against the user's intention to log out. We prevent such an auto-login and instead redirect the user to your other system, where you can serve some confirmation page (e.g. "You've logged out of Nextcloud, but are still logged into the main system. Going to Nextcloud again would automatically log you in.")
+- 另一套协助处理用户登录请求的 web 系统，我们称之为 **身份提供方（Identity Provider）**。
 
 
-### Example auto-login-trigger endpoint
+## 身份提供方要求
 
-Here's a [Symfony](https://symfony.com/) controller which demonstrates what your Identity Provider auto-login-trigger endpoint might be like:
+所谓身份提供方，是你自己的另一套 web 系统，它需要提供 2 个端点：
+
+- **自动登录触发端点**（例如 `https://your-other-system/nextcloud/auto-login?targetPath=/apps/files/`）—— 用户未登录 Nextcloud 且需要开启新的登录会话时，会被送到这里。该端点负责先让用户在身份提供方完成认证，然后把用户重定向到 JWT Auth 应用（例如 `https://your-nextcloud/apps/jwtauth/?token=JWT_TOKEN_HERE&targetPath=/apps/files/`）。参见[下方示例实现](#示例自动登录触发端点)。
+
+- **已登出 Nextcloud 确认页**（例如 `https://your-other-system/nextcloud/logged-out`）—— 用户在 Nextcloud 界面中执行登出操作后会被送到这里。如果把用户重定向回 Nextcloud 首页（或登录页），会再次触发自动登录流程，这违背了用户想要登出的意图。因此我们阻止这种自动登录，改为把用户送到你的系统，由你提供一个确认页（例如："你已登出 Nextcloud，但仍登录在主系统中。再次访问 Nextcloud 会自动重新登录。"）
+
+
+### 示例：自动登录触发端点
+
+下面是一个 [Symfony](https://symfony.com/) 控制器，演示身份提供方的自动登录触发端点大致如何实现：
 
 ```php
 <?php
@@ -67,7 +67,7 @@ class NextcloudAutoLoginController extends AbstractController {
 		Request $request,
 		\App\NextcloudBundle\Helper\JwtAuthTokenGenerator $jwtAuthTokenGenerator,
 	): RedirectResponse {
-		// This is the relative Nextcloud URL that the user wants to go to.
+		// 用户想要访问的 Nextcloud 相对 URL。
 		$targetPath = (string) $request->query->get('targetPath', '/');
 
 		$targetPathSanitized = \filter_var($targetPath, \FILTER_SANITIZE_URL);
@@ -81,8 +81,8 @@ class NextcloudAutoLoginController extends AbstractController {
 		$user = $this->getUser();
 
 		if ($user === null) {
-			// User not logged into our system.
-			// Let's start a login flow, which would lead us back here.
+			// 用户尚未登录我们的系统。
+			// 先发起登录流程，登录完成后会回到这里。
 			return $this->redirectToRoute('user.login', [
 				'next' => $this->generateUrl('nextcloud.auto_login', [
 					'targetPath' => $targetPath,
@@ -92,9 +92,8 @@ class NextcloudAutoLoginController extends AbstractController {
 
 		$userId = $user->getNextcloudUserId();
 
-		// This controlls how long the JWT token would be valid.
-		// Both your systems' clocks need to be in sync with a deviation of not more
-		// than the specified number of seconds.
+		// 控制 JWT 令牌的有效时长。
+		// 两套系统的时钟需要保持同步，偏差不能超过这里指定的秒数。
 		$leewaySeconds = 10;
 
 		$token = $jwtAuthTokenGenerator->generateTokenForUserId($userId, $leewaySeconds);
@@ -111,7 +110,7 @@ class NextcloudAutoLoginController extends AbstractController {
 }
 ```
 
-You'd need the following `JwtAuthTokenGenerator` helper class to generate the tokens:
+还需要下面这个 `JwtAuthTokenGenerator` 辅助类来生成令牌：
 
 ```php
 <?php
@@ -153,80 +152,80 @@ class JwtAuthTokenGenerator {
 }
 ```
 
-The `$issuer` value currently doesn't matter.
+`$issuer` 的值目前无关紧要。
 
-`$sharedSecret` must be strong -- at least 12 characters and containing at least one special character (`*&!@%^#$`).
-It must match the `SharedSecret` configuration value specified for the app (see below).
+`$sharedSecret` 必须足够强 —— 至少 12 个字符，且至少包含一个特殊字符（`*&!@%^#$`）。
+它必须与应用配置的 `SharedSecret` 值一致（见下文）。
 
-If you are generating the JWT tokens in another way (not using [PHP](https://php.net/) or not using the [rbdwllr/reallysimplejwt](https://packagist.org/packages/rbdwllr/reallysimplejwt) library), do note that expiration time claims (`nbf`, `exp`) are required. Without them, JWT token validation would fail.
-
-
-## Application configuration values
-
-The JWT Auth Nextcloud application requires the following configuration values:
-
-- `AutoLoginTriggerUri` - a full URL pointing to your Identity Provider's **auto-login-trigger endpoint** (e.g. `https://your-other-system/nextcloud/auto-login?targetPath=__TARGET_PATH__`). The `__TARGET_PATH__` placeholder gets replaced with the relative path of the Nextcloud resource the user is trying to visit. (e.g. `https://your-other-system/nextcloud/auto-login?targetPath=/apps/files/`)
-
-- `LogoutConfirmationUri` - a full URL pointing to your Identity Provider's **logged out of Nextcloud confirmation page** (e.g. `https://your-other-system/nextcloud/logged-out`)
-
-- `SharedSecret` - a secret string (at least 12 characters and containing at least one special character (`*&!@%^#$`)) used to sign the JWT tokens. This secret must be shared between the JWT Auth app in Nextcloud and your Identity Provider system. That is, both systems need to use the same secret value or JWT tokens would not be considered valid.
-
-- `AutoCreateUser` (optional, default `false`) - when set to `true`, a user who authenticates successfully via JWT but does not exist in Nextcloud yet is created automatically. Nextcloud requires a non-empty password at creation time, so the app assigns a **random, unknown-to-anyone password**; the account is effectively usable only through this SSO flow, and an admin can reset the password later if needed. When `false` (the default), login is rejected with `Tried to log in with a user which does not exist.` and the account must be provisioned beforehand (manually or via the User Provisioning API).
-
-Learn more in [Installation](#installation).
+如果你用其他方式生成 JWT 令牌（不是 [PHP](https://php.net/)，或不是 [rbdwllr/reallysimplejwt](https://packagist.org/packages/rbdwllr/reallysimplejwt) 库），请注意：过期时间声明（`nbf`、`exp`）是必需的，缺少它们会导致 JWT 令牌校验失败。
 
 
-## Installation
+## 应用配置项
 
-This JWT Auth Nextcloud application is not available on the Nextcloud [App Store](https://apps.nextcloud.com/) yet, so you **need to install it manually**.
+JWT Auth 应用支持以下配置项：
 
-To install it, place its files in a `apps/jwtauth` directory.
-Example: `git clone git@github.com:devture/nextcloud-app-jwtauth apps/jwtauth`.
+- `AutoLoginTriggerUri` - 指向身份提供方 **自动登录触发端点** 的完整 URL（例如 `https://your-other-system/nextcloud/auto-login?targetPath=__TARGET_PATH__`）。其中 `__TARGET_PATH__` 占位符会被替换为用户想要访问的 Nextcloud 资源的相对路径（例如 `https://your-other-system/nextcloud/auto-login?targetPath=/apps/files/`）。
 
-Then install the app's dependencies using [composer](https://getcomposer.org/): `cd apps/jwtauth; make composer; cd ..`
+- `LogoutConfirmationUri` - 指向身份提供方 **已登出 Nextcloud 确认页** 的完整 URL（例如 `https://your-other-system/nextcloud/logged-out`）。
 
-The app only needs one runtime dependency (`rbdwllr/reallysimplejwt`) and no PHP extensions beyond what Nextcloud already requires.
+- `SharedSecret` - 用于签署 JWT 令牌的密钥字符串（至少 12 个字符，且至少包含一个特殊字符（`*&!@%^#$`））。该密钥由 Nextcloud 端的 JWT Auth 应用与身份提供方系统共享，两套系统必须使用相同的密钥值，否则 JWT 令牌会被判定无效。
 
-**Offline installations**: the app needs no network at runtime, so the easiest way is to install dependencies on a machine with internet access and then copy the whole `apps/jwtauth` directory **including `vendor/`** to the target server. If `vendor/` is missing, the app logs an error and JWT validation fails (the rest of Nextcloud keeps working), so double-check that `apps/jwtauth/vendor/autoload.php` exists:
+- `AutoCreateUser`（可选，默认 `false`）- 设为 `true` 时，通过 JWT 认证成功但尚不存在于 Nextcloud 中的用户会被自动创建。由于 Nextcloud 创建用户时要求密码非空，应用会为其分配一个**随机且无人知晓的密码**；该账号实际上只能通过这套 SSO 流程登录，管理员之后也可以按需重置密码。为 `false`（默认值）时，此类登录会被拒绝并提示 `Tried to log in with a user which does not exist.`，账号必须提前准备好（手动创建或通过用户供给 API）。
+
+更多信息见[安装](#安装)一节。
+
+
+## 安装
+
+本应用尚未上架 Nextcloud [应用商店](https://apps.nextcloud.com/)，因此需要**手动安装**。
+
+将代码放置到 `apps/jwtauth` 目录即可。
+例如：`git clone https://github.com/Morty886/jwtauth-new.git apps/jwtauth`。
+
+然后使用 [composer](https://getcomposer.org/) 安装依赖：`cd apps/jwtauth; make composer; cd ..`
+
+应用运行时只需要一个依赖（`rbdwllr/reallysimplejwt`），除 Nextcloud 本身要求的 PHP 扩展外无需额外扩展。
+
+**离线安装**：应用运行时不需要访问网络，最简单的方式是在有外网的机器上装好依赖，然后把整个 `apps/jwtauth` 目录（**包括 `vendor/`**）复制到目标服务器。如果 `vendor/` 缺失，应用会记录错误日志且 JWT 校验会失败（Nextcloud 其他功能不受影响），所以请务必确认 `apps/jwtauth/vendor/autoload.php` 存在：
 
 ```bash
-ls apps/jwtauth/vendor/rbdwllr/reallysimplejwt/src/Token.php   # must exist
+ls apps/jwtauth/vendor/rbdwllr/reallysimplejwt/src/Token.php   # 必须存在
 php -r 'require "apps/jwtauth/vendor/autoload.php"; var_dump(class_exists("ReallySimpleJWT\\Token"));'
 ```
 
-`vendor/` is listed in `.gitignore`, so a fresh `git clone` **never** contains it - it is always something you have to produce (via composer, or by copying it over).
+`vendor/` 已列入 `.gitignore`，因此新 `git clone` 出来的目录**永远不包含它** —— 它总是需要你自己生成（通过 composer，或者从别处复制）。
 
-**How the dependencies get loaded**: Nextcloud loads `composer/autoload.php` (if present) when it registers an app's autoloader - it does **not** look at `appinfo/autoload.php`. This app therefore ships `composer/autoload.php`, which loads `vendor/autoload.php` and registers `OCA\JwtAuth\` => `lib/`. `Application::register()` loads the vendor autoloader as well, as a second safety net.
+**依赖是如何被加载的**：Nextcloud 在注册应用的自动加载器时会加载 `composer/autoload.php`（如果存在）—— 它**不会**去看 `appinfo/autoload.php`。因此本应用自带 `composer/autoload.php`，由它加载 `vendor/autoload.php` 并注册 `OCA\JwtAuth\` => `lib/` 的映射。`Application::register()` 中也会再加载一次 vendor 自动加载器，作为第二重保险。
 
-**Note on tests**: PHPUnit is deliberately not a composer dependency (production servers don't need it, and its dependency graph needs `ext-tokenizer`). To run the unit tests locally, install it first:
+**关于测试**：PHPUnit 被有意排除在 composer 依赖之外（生产服务器用不到它，而且它的依赖图需要 `ext-tokenizer` 扩展）。本地运行单元测试前需要先安装它：
 
 ```bash
 composer require --dev phpunit/phpunit ^9.6
 make test
 ```
 
-There is also a dependency-free smoke test that runs with a plain PHP CLI (no Nextcloud, no composer, no PHPUnit). It validates the JWT parsing logic (expired / not-yet-valid / wrong secret / missing claims / numeric uid) and the app autoloader:
+另外还有一个零依赖的冒烟测试，用普通 PHP CLI 即可运行（不需要 Nextcloud、composer 和 PHPUnit）。它验证 JWT 解析逻辑（过期 / 尚未生效 / 密钥错误 / 缺少声明 / 数字型 uid）以及应用的自动加载器：
 
 ```bash
-php tests/smoke_parser.php   # or: make smoke
+php tests/smoke_parser.php   # 或者: make smoke
 ```
 
-After that, specify the required [Application configuration values](#application-configuration-values). Example:
+之后，配置所需的[应用配置项](#应用配置项)。示例：
 
 ```bash
 ./occ config:system:set jwtauth AutoLoginTriggerUri --value="https://your-other-system/nextcloud/auto-login?targetPath=__TARGET_PATH__"
 
-./occ config:system:set jwtauth LogoutConfirmationUri --value="https://your-other-system/nextcloud/nextcloud/logged-out"
+./occ config:system:set jwtauth LogoutConfirmationUri --value="https://your-other-system/nextcloud/logged-out"
 
 ./occ config:system:set jwtauth SharedSecret --value="jJJ@wPHNNnLVLd!@__wkqLFbLd9tT!VXjkC973xMR!7cjvz4WfFgWRstH"
 
-# Optional: create JWT-authenticated users on first login instead of rejecting them.
+# 可选：JWT 登录的用户首次登录时自动创建账号（默认是拒绝登录）。
 ./occ config:system:set jwtauth AutoCreateUser --value=true --type=boolean
 ```
 
-Finally, enable the app: `./occ app:enable jwtauth`.
+最后启用应用：`./occ app:enable jwtauth`。
 
-From that point on, the Nextcloud `/login` page will be unavailable.
-(A way to get to it is to access it using `/login?forceStay=1`.)
+从这一刻起，Nextcloud 的 `/login` 页面将不再可用。
+（如需访问原生登录页，可以带上 `/login?forceStay=1` 参数。）
 
-All other requests to the `/login` page would be automatically captured and directed to your Identity Provider system (e.g. `https://your-other-system/nextcloud/auto-login`), before being brought back to Nextcloud.
+其他所有对 `/login` 页面的请求都会被自动拦截并转发到你的身份提供方系统（例如 `https://your-other-system/nextcloud/auto-login`），完成认证后再回到 Nextcloud。
