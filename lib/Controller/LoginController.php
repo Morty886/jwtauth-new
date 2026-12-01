@@ -15,6 +15,7 @@ use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\Attribute\UseSession;
 use OCP\AppFramework\Http\DataDisplayResponse;
 use OCP\AppFramework\Http\RedirectResponse;
+use OCP\Files\IRootFolder;
 use OCP\IRequest;
 use OCP\ISession;
 use OCP\IURLGenerator;
@@ -74,6 +75,11 @@ class LoginController extends Controller {
 	 */
 	private $jwtAuthConfig;
 
+	/**
+	 * @var IRootFolder
+	 */
+	private $rootFolder;
+
 	public function __construct(
 		$AppName,
 		IRequest $request,
@@ -84,7 +90,8 @@ class LoginController extends Controller {
 		IProvider $tokenProvider,
 		LoggerInterface $logger,
 		JwtAuthTokenParser $jwtAuthTokenParser,
-		JwtAuthConfig $jwtAuthConfig
+		JwtAuthConfig $jwtAuthConfig,
+		IRootFolder $rootFolder
 	) {
 		parent::__construct($AppName, $request);
 
@@ -96,6 +103,7 @@ class LoginController extends Controller {
 		$this->logger = $logger;
 		$this->jwtAuthTokenParser = $jwtAuthTokenParser;
 		$this->jwtAuthConfig = $jwtAuthConfig;
+		$this->rootFolder = $rootFolder;
 	}
 
 	#[PublicPage]
@@ -226,6 +234,34 @@ class LoginController extends Controller {
 	}
 
 	/**
+	 * 确保用户家目录（data/<uid>/files）已创建。
+	 * createUser() 只创建账号记录，files 应用的 getStorageInfo() 在家目录缺失时
+	 * 会直接抛 "The root directory of the user's files is missing"（500）。
+	 * 实测 IRootFolder::getUserFolder() 对缺失目录只读不建，故用 View::mkdir 兜底
+	 * （物理目录 + 文件缓存一起初始化）。失败不阻断登录，只记录日志。
+	 */
+	private function ensureUserHome(IUser $user): void {
+		$uid = $user->getUID();
+		try {
+			// 初始化用户挂载点（NC 35 稳定 API；注意不存在 Filesystem::setupFS()）
+			\OC\Files\Filesystem::initMountPoints($uid);
+
+			// 显式创建 files 根目录：View::mkdir 会同时写物理目录与文件缓存，
+			// files 应用的 getStorageInfo() 依赖缓存中的根目录条目
+			$view = new \OC\Files\View('/' . $uid);
+			if (!$view->is_dir('/files')) {
+				$view->mkdir('/files');
+				$this->logger->info('JWT Auth: created missing user home', ['user' => $uid]);
+			}
+		} catch (\Throwable $e) {
+			$this->logger->error(
+				'JWT Auth: failed to initialize user home for ' . $uid . ': ' . $e->getMessage(),
+				['exception' => $e]
+			);
+		}
+	}
+
+	/**
 	 * Log the user in without a password.
 	 *
 	 * This mirrors what the (actively maintained) community SSO apps do on
@@ -248,6 +284,13 @@ class LoginController extends Controller {
 		if (!($this->userSession instanceof UserSession)) {
 			throw new \RuntimeException('unexpected IUserSession implementation: ' . get_class($this->userSession));
 		}
+
+		// 确保用户家目录与骨架文件已初始化。
+		// createUser() 只创建账号记录，家目录依赖首次文件访问时懒创建；
+		// 而 files 应用的 getStorageInfo() 在目录缺失时会直接抛
+		// "The root directory of the user's files is missing"（500），
+		// 故在登录时显式创建（对历史残缺账号同样有效）。
+		$this->ensureUserHome($user);
 
 		$this->session->regenerateId();
 
