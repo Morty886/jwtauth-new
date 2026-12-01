@@ -1,0 +1,16 @@
+{
+    "name": "devture/nextcloud-app-jwtauth",
+    "description": "Single-single-on application for Nextcloud using JWT tokens",
+    "type": "project",
+    "license": "AGPL",
+    "authors": [
+        {
+            "name": "Slavi Pantaleev",
+            "email": "slavi@devture.com"
+        }
+    ],
+    "require": {
+        "php": ">=8.1",
+        "rbdwllr/reallysimplejwt": "^4.0"
+    }
+}

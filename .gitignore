@@ -1,0 +1,4 @@
+vendor/
+.workbuddy/
+*.bak
+*-bak
